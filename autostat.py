@@ -77,41 +77,48 @@ SESSION.headers.update(HEADERS)
 
 # Request JSON data from the API with automatic retries.
 #
-# If a network, timeout, decoding, or HTTP error occurs, the request is retried
-# up to `tries` times. The waiting period grows after each failure:
+# Network, timeout and decoding errors, plus HTTP 429 and 5xx responses, are
+# retried up to `tries` times. The waiting period grows after each failure:
 #
 #     delay = backoff * (attempt_number + 1)
 #
-# This creates a simple linear backoff so temporary API problems do not
-# immediately terminate the program.
+# A 429 response's Retry-After header is honored when it asks for a longer
+# wait. Other HTTP errors (401, 403, 404, ...) will not fix themselves on a
+# retry, so they stop the program immediately instead of spending API quota.
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
 def get_json(url: str, *, tries: int = 4, backoff: float = 0.6):
     last_err = None
     for i in range(tries):
+        delay = backoff * (i + 1)
         try:
             resp = SESSION.get(url, timeout=TIMEOUT)
-            if not resp.ok:
-                msg = (resp.text or "")[:500]
-                raise requests.HTTPError(f"{resp.status_code} for {url}\n{msg}", response=resp)
-            return resp.json()
+            if resp.ok:
+                return resp.json()
+
+            msg = (resp.text or "")[:500]
+            last_err = requests.HTTPError(
+                f"{resp.status_code} for {url}\n{msg}", response=resp
+            )
+            if resp.status_code not in RETRYABLE_STATUS:
+                raise SystemExit(f"Request failed (not retryable): {last_err}")
+
+            if resp.status_code == 429:
+                try:
+                    delay = max(delay, float(resp.headers.get("Retry-After", 0)))
+                except (TypeError, ValueError):
+                    pass
         except (requests.exceptions.ContentDecodingError,
                 requests.exceptions.ChunkedEncodingError,
                 requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout,
-                requests.HTTPError) as e:
+                ValueError) as e:
             last_err = e
-            time.sleep(backoff * (i + 1))
+
+        if i < tries - 1:
+            time.sleep(delay)
     raise SystemExit(f"Failed after {tries} tries: {last_err}")
-
-
-# Calculate season scoring totals for each FBS team.
-#
-# For every FBS-vs-FBS game:
-#     points_for     += points scored by the team
-#     points_against += points scored by the opponent
-#
-# These totals later become the numerators of the offensive and defensive
-# efficiency formulas. Games against non-FBS teams are excluded so large
-# mismatches do not artificially inflate a team's raw rating.
 
 
 def add_missing_live_teams(ratings_df: pd.DataFrame,
@@ -255,20 +262,6 @@ def _extract_team_name(value):
 
 
 def _extract_team_points(value):
-    """Return current points whether the scoreboard uses a team object or flat fields."""
-    if isinstance(value, dict):
-        return value.get("points")
-    return None
-
-
-def _extract_team_name(value):
-    """Return a team name whether CFBD gives us a string or a nested object."""
-    if isinstance(value, dict):
-        return value.get("name") or value.get("team") or value.get("school")
-    return value
-
-
-def _extract_team_points(value):
     """Return current points whether the scoreboard uses nested or flat fields."""
     if isinstance(value, dict):
         return value.get("points")
@@ -301,12 +294,6 @@ def merge_live_games(games: list,
         if g.get("id") is not None
     }
 
-    live_ids = {
-        str(g.get("id"))
-        for g in live_scoreboard
-        if g.get("id") is not None
-    }
-
     def drive_game_id(d):
         for field in ("gameId", "game_id", "gameID"):
             value = d.get(field)
@@ -314,12 +301,12 @@ def merge_live_games(games: list,
                 return str(value)
         return None
 
-    # Keep every completed-game drive; remove only records for games that are
-    # currently live so the live endpoint cannot double-count them.
-    updated_drives = [
-        d for d in drives_raw
-        if drive_game_id(d) not in live_ids
-    ]
+    # Drives taken from the live play-by-play endpoint, and the IDs of the
+    # games they came from. A game's /drives records are replaced only after
+    # its live drives were actually retrieved (see the end of this function),
+    # so a failed live request can never leave live points with no drives.
+    live_drives = []
+    merged_live_ids = set()
 
     live_metadata = []
 
@@ -385,6 +372,66 @@ def merge_live_games(games: list,
             print(f"Skipping live game {gid}: live score unavailable")
             continue
 
+        # ID map for live drive attribution.
+        live_team_names = {}
+        if home_id is not None:
+            live_team_names[str(home_id)] = home_team
+        if away_id is not None:
+            live_team_names[str(away_id)] = away_team
+
+        # Fetch live drives BEFORE touching the game record. If they are
+        # unavailable, the live score is not applied either, and the game keeps
+        # whatever /games and /drives already reported for it.
+        live_game = get_json_optional(
+            f"https://api.collegefootballdata.com/live/plays?gameId={game_id}"
+        )
+        if not isinstance(live_game, dict):
+            print(f"Skipping live game {gid}: live play-by-play unavailable")
+            continue
+
+        completed_drives = 0
+        team_live_drives = Counter()
+        game_live_drives = []
+
+        for drive in (live_game.get("drives") or []):
+            offense_id = drive.get("offenseId")
+            defense_id = drive.get("defenseId")
+
+            offense = (
+                live_team_names.get(str(offense_id))
+                if offense_id is not None else None
+            )
+            defense = (
+                live_team_names.get(str(defense_id))
+                if defense_id is not None else None
+            )
+
+            # If drive IDs are present but not on the scoreboard object,
+            # fall back to the FBS team directory.
+            if not offense and offense_id is not None:
+                offense = team_id_map.get(str(offense_id), {}).get("school")
+            if not defense and defense_id is not None:
+                defense = team_id_map.get(str(defense_id), {}).get("school")
+
+            offense = offense or _extract_team_name(drive.get("offense"))
+            defense = defense or _extract_team_name(drive.get("defense"))
+
+            result = drive.get("result")
+
+            # Only completed drives affect efficiency.
+            if not offense or not defense or not result:
+                continue
+
+            game_live_drives.append({
+                "gameId": game_id,
+                "offense": offense,
+                "defense": defense,
+            })
+
+            team_live_drives[offense] += 1
+            completed_drives += 1
+
+        # Live drives are in hand, so the live score can now be applied.
         # Add the live game to the season game list if /games does not already
         # contain it. This is what lets a team with no previous FBS game appear
         # and receive live PF/PA.
@@ -406,59 +453,13 @@ def merge_live_games(games: list,
         game_record["homePoints"] = float(home_points)
         game_record["awayPoints"] = float(away_points)
         game_record["completed"] = False
+        # Marks a game whose partial score was deliberately merged from the
+        # live feed. Unfinished games without this flag are left out of the
+        # ratings (see is_rateable_game).
+        game_record["_live"] = True
 
-        # ID map for live drive attribution.
-        live_team_names = {}
-        if home_id is not None:
-            live_team_names[str(home_id)] = home_team
-        if away_id is not None:
-            live_team_names[str(away_id)] = away_team
-
-        live_game = get_json_optional(
-            f"https://api.collegefootballdata.com/live/plays?gameId={game_id}"
-        )
-
-        completed_drives = 0
-        team_live_drives = Counter()
-
-        if isinstance(live_game, dict):
-            for drive in (live_game.get("drives") or []):
-                offense_id = drive.get("offenseId")
-                defense_id = drive.get("defenseId")
-
-                offense = (
-                    live_team_names.get(str(offense_id))
-                    if offense_id is not None else None
-                )
-                defense = (
-                    live_team_names.get(str(defense_id))
-                    if defense_id is not None else None
-                )
-
-                # If drive IDs are present but not on the scoreboard object,
-                # fall back to the FBS team directory.
-                if not offense and offense_id is not None:
-                    offense = team_id_map.get(str(offense_id), {}).get("school")
-                if not defense and defense_id is not None:
-                    defense = team_id_map.get(str(defense_id), {}).get("school")
-
-                offense = offense or _extract_team_name(drive.get("offense"))
-                defense = defense or _extract_team_name(drive.get("defense"))
-
-                result = drive.get("result")
-
-                # Only completed drives affect efficiency.
-                if not offense or not defense or not result:
-                    continue
-
-                updated_drives.append({
-                    "gameId": game_id,
-                    "offense": offense,
-                    "defense": defense,
-                })
-
-                team_live_drives[offense] += 1
-                completed_drives += 1
+        live_drives.extend(game_live_drives)
+        merged_live_ids.add(gid)
 
         print(
             f"LIVE INCLUDED: {away_team} {away_points} - "
@@ -483,14 +484,48 @@ def merge_live_games(games: list,
             "awayOffensiveDrives": team_live_drives[away_team],
         })
 
+    # Keep every /drives record except those for games successfully merged
+    # from the live feed, so the live drives cannot be double-counted.
+    updated_drives = [
+        d for d in drives_raw
+        if drive_game_id(d) not in merged_live_ids
+    ]
+    updated_drives.extend(live_drives)
+
     return games, updated_drives, live_metadata
 
 
+def is_rateable_game(g: dict) -> bool:
+    """
+    Return True when a game's score belongs in the ratings.
 
+    A game counts when CFBD has not marked it unfinished, or when its partial
+    score was merged on purpose from the live feed (merge_live_games sets
+    "_live"). An unfinished game that /games reports with a partial score, for
+    example because the scoreboard request failed, is left out so a half-played
+    game never enters the ratings unmarked.
+    """
+    return g.get("completed") is not False or bool(g.get("_live"))
+
+
+
+# Calculate season scoring totals for each FBS team.
+#
+# For every FBS-vs-FBS game:
+#     points_for     += points scored by the team
+#     points_against += points scored by the opponent
+#
+# These totals later become the numerators of the offensive and defensive
+# efficiency formulas. Games against non-FBS teams are excluded so large
+# mismatches do not artificially inflate a team's raw rating.
 def get_points(games: list) -> pd.DataFrame:
     """Return each FBS team's total points scored and allowed in games against other FBS teams."""
     team_totals = {}
     for g in games:
+        # Skip unfinished games unless they were merged from the live feed.
+        if not is_rateable_game(g):
+            continue
+
         home = g.get("homeTeam")
         away = g.get("awayTeam")
         home_conf = g.get("homeConference")
@@ -523,6 +558,14 @@ def get_points(games: list) -> pd.DataFrame:
                 }
             team_totals[away]["points_for"] += float(away_pts)
             team_totals[away]["points_against"] += float(home_pts)
+
+    # Between seasons (or before Week 0 kicks off) there are no scored
+    # FBS-vs-FBS games yet. Stop with a clear message instead of a KeyError.
+    if not team_totals:
+        raise SystemExit(
+            f"No scored FBS-vs-FBS games found for {YEAR} yet. "
+            "Nothing to rate; set CFB_YEAR to rate a previous season."
+        )
 
     df = pd.DataFrame(team_totals.values())
     print("points_df shape (ALL):", df.shape)
@@ -761,6 +804,10 @@ def build_game_efficiency(games: list, game_drive_counts: dict, fbs_teams: set) 
         if home_pts is None or away_pts is None:
             continue
 
+        # Skip unfinished games unless they were merged from the live feed.
+        if not is_rateable_game(g):
+            continue
+
         game_id = g.get("id")
         if game_id is None:
             continue
@@ -844,6 +891,8 @@ def solve_adjusted_efficiency(game_eff_df: pd.DataFrame) -> pd.DataFrame:
         game_eff_df["def_rating"],
     ]).mean()
 
+    opponents_by_team = game_eff_df.groupby("team")["opponent"].apply(list)
+
     M = np.zeros((2 * n, 2 * n))
     b = np.zeros(2 * n)
 
@@ -861,8 +910,7 @@ def solve_adjusted_efficiency(game_eff_df: pd.DataFrame) -> pd.DataFrame:
         M[n + i, n + i] = 1.0
         b[n + i] = league_avg + weight * avg_def.get(team, league_avg)
 
-        group = game_eff_df[game_eff_df["team"] == team]
-        for opp in group["opponent"]:
+        for opp in opponents_by_team[team]:
             j = idx.get(opp)
             if j is None:
                 continue
@@ -1240,12 +1288,9 @@ def build_schedule_csv(games: list, ratings_df: pd.DataFrame, data_dir: str):
         home_points = game.get("homePoints")
         away_points = game.get("awayPoints")
 
-        # Determine live state from the patched game record.
-        is_live = bool(
-            game.get("completed") is False
-            and home_points is not None
-            and away_points is not None
-        )
+        # A game is live only when merge_live_games merged it from the live
+        # feed; that is the same rule the ratings use.
+        is_live = bool(game.get("_live"))
 
         for team, opponent, location, team_conf, opp_conf, team_pts, opp_pts in [
             (home, away, "Home", home_conf, away_conf, home_points, away_points),
@@ -1336,9 +1381,7 @@ def main():
     games_url = f"https://api.collegefootballdata.com/games?year={YEAR}&seasonType=both"
     games = get_json(games_url)
 
-    drives_raw = get_json(
-        f"https://api.collegefootballdata.com/drives?year={YEAR}&seasonType=both"
-    )
+    drives_raw = get_drives_raw(YEAR)
 
     # Live games are intentionally layered on top of the normal season data.
     # Current scores + completed live drives affect efficiency, but W/L stays
@@ -1411,7 +1454,6 @@ def main():
         "AdjEM Rank": "AdjRk",
         "win_pct": "Win %",
         "Pyth Win Pct": "PyW %",
-        "Luck Z": "Luck Z",
         "off_rating": "ORtg",
         "def_rating": "DRtg",
         "points_for": "PF",
